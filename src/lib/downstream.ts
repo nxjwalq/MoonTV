@@ -25,9 +25,9 @@ export async function searchFromApi(
       apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(query);
     const apiName = apiSite.name;
 
-    // 添加超时处理
+    // 添加超时处理（单源 4.5s 超时，避免慢源拖累聚合搜索）
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    const timeoutId = setTimeout(() => controller.abort(), 4500);
 
     const response = await fetch(apiUrl, {
       headers: API_CONFIG.search.headers,
@@ -114,7 +114,7 @@ export async function searchFromApi(
             const pageController = new AbortController();
             const pageTimeoutId = setTimeout(
               () => pageController.abort(),
-              8000
+              4500
             );
 
             const pageResponse = await fetch(pageUrl, {
