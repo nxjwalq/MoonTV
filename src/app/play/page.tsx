@@ -408,24 +408,155 @@ function PlayPageClient() {
     }
   };
 
-  // 去广告相关函数
+  // 去广告相关函数：精准识别并切除夹在 #EXT-X-DISCONTINUITY 之间的插播广告切片
   function filterAdsFromM3U8(m3u8Content: string): string {
     if (!m3u8Content) return '';
-
-    // 按行分割M3U8内容
-    const lines = m3u8Content.split('\n');
-    const filteredLines = [];
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-
-      // 只过滤#EXT-X-DISCONTINUITY标识
-      if (!line.includes('#EXT-X-DISCONTINUITY')) {
-        filteredLines.push(line);
-      }
+    if (
+      !m3u8Content.includes('#EXT-X-DISCONTINUITY') ||
+      !m3u8Content.includes('#EXTINF:')
+    ) {
+      return m3u8Content;
     }
 
-    return filteredLines.join('\n');
+    const rawLines = m3u8Content.replace(/\r\n/g, '\n').split('\n');
+    const hasEndList = rawLines.some((l) => l.trim() === '#EXT-X-ENDLIST');
+
+    // 提取头部（第一个 #EXTINF 或 #EXT-X-DISCONTINUITY 之前的全局标签）
+    const headerLines: string[] = [];
+    let bodyStartIdx = 0;
+    for (let i = 0; i < rawLines.length; i++) {
+      const t = rawLines[i].trim();
+      if (t.startsWith('#EXTINF:') || t.startsWith('#EXT-X-DISCONTINUITY')) {
+        bodyStartIdx = i;
+        break;
+      }
+      headerLines.push(rawLines[i]);
+    }
+
+    const bodyLines = rawLines
+      .slice(bodyStartIdx)
+      .filter((l) => l.trim() !== '#EXT-X-ENDLIST');
+
+    // 按 #EXT-X-DISCONTINUITY 分块
+    type Block = {
+      lines: string[];
+      segCount: number;
+      duration: number;
+      prefix: string;
+    };
+
+    const getUriPrefix = (uri: string): string => {
+      const clean = uri.split('?')[0].trim();
+      const idx = clean.lastIndexOf('/');
+      return idx >= 0 ? clean.slice(0, idx + 1) : '';
+    };
+
+    const blocks: Block[] = [];
+    let current: string[] = [];
+
+    const flushBlock = () => {
+      if (current.length === 0) return;
+      let segCount = 0;
+      let duration = 0;
+      const prefixCount = new Map<string, number>();
+
+      for (const line of current) {
+        const t = line.trim();
+        if (t.startsWith('#EXTINF:')) {
+          const m = t.match(/#EXTINF:([\d.]+)/);
+          if (m) duration += parseFloat(m[1]) || 0;
+        } else if (t && !t.startsWith('#')) {
+          segCount += 1;
+          const p = getUriPrefix(t);
+          prefixCount.set(p, (prefixCount.get(p) || 0) + 1);
+        }
+      }
+
+      let mainPrefix = '';
+      let maxCnt = -1;
+      prefixCount.forEach((cnt, p) => {
+        if (cnt > maxCnt) {
+          maxCnt = cnt;
+          mainPrefix = p;
+        }
+      });
+
+      if (segCount > 0) {
+        blocks.push({ lines: current, segCount, duration, prefix: mainPrefix });
+      }
+      current = [];
+    };
+
+    for (const line of bodyLines) {
+      if (line.trim().startsWith('#EXT-X-DISCONTINUITY')) {
+        flushBlock();
+      } else {
+        current.push(line);
+      }
+    }
+    flushBlock();
+
+    if (blocks.length <= 1) return m3u8Content;
+
+    // 计算总时长与主路径前缀（按累计时长占比决定正片前缀）
+    let totalDuration = 0;
+    const prefixDuration = new Map<string, number>();
+    for (const b of blocks) {
+      totalDuration += b.duration;
+      prefixDuration.set(
+        b.prefix,
+        (prefixDuration.get(b.prefix) || 0) + b.duration
+      );
+    }
+
+    let dominantPrefix = '';
+    let maxDur = -1;
+    prefixDuration.forEach((dur, p) => {
+      if (dur > maxDur) {
+        maxDur = dur;
+        dominantPrefix = p;
+      }
+    });
+
+    const isHighFreqDiscontinuity = blocks.length > 20;
+
+    const keptBlocks = blocks.filter((b) => {
+      const diffPrefix = b.prefix !== dominantPrefix;
+      // 规则 A：目录/域名与正片不同，且时长 <= 60s（命中量子、360等独立广告包）
+      if (diffPrefix && b.duration > 0 && b.duration <= 60) {
+        return false;
+      }
+      // 规则 B：常规分片结构下，长视频中插播的 <= 45s 且 <= 15 片的短块（命中非凡等同目录插播广告）
+      if (
+        !isHighFreqDiscontinuity &&
+        totalDuration > 180 &&
+        b.duration > 0 &&
+        b.duration <= 45 &&
+        b.segCount <= 15
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    // 安全兜底：避免极端情况误删正片
+    const keptDuration = keptBlocks.reduce((acc, b) => acc + b.duration, 0);
+    if (keptBlocks.length === 0 || keptDuration < totalDuration * 0.5) {
+      return m3u8Content;
+    }
+
+    const output: string[] = [...headerLines];
+    keptBlocks.forEach((b, idx) => {
+      if (idx > 0) {
+        output.push('#EXT-X-DISCONTINUITY');
+      }
+      output.push(...b.lines);
+    });
+    if (hasEndList) {
+      output.push('#EXT-X-ENDLIST');
+    }
+
+    return output.join('\n');
   }
 
   class CustomHlsJsLoader extends Hls.DefaultConfig.loader {
